@@ -1,0 +1,6 @@
+{
+  "name": "BUGA DESIGN STUDIO - VR Spatial Archive",
+  "description": "고급 인테리어 디자인 스튜디오 BUGA의 3D VR 파노라마 렌더링 뷰어 및 현장 아카이브 시스템",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

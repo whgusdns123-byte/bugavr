@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Project } from './types';
 import { initialProjects } from './data/projects';
 import { Header } from './components/Header';
@@ -11,7 +11,19 @@ import { ProjectList } from './components/ProjectList';
 import { ProjectDetail } from './components/ProjectDetail';
 import { ProjectFormModal } from './components/ProjectFormModal';
 import { AdminLoginModal } from './components/AdminLoginModal';
-import { ArrowUp, Trash2 } from 'lucide-react';
+import {
+  isCloudSyncConfigured,
+  fetchProjectsFromCloud,
+  saveProjectsToCloud,
+} from './utils/cloudSync';
+import {
+  ArrowUp,
+  Trash2,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+  CloudOff,
+} from 'lucide-react';
 
 // Helper to detect and discard legacy dummy/mock projects
 const isLegacyDummyProject = (p: Project): boolean => {
@@ -23,45 +35,63 @@ const isLegacyDummyProject = (p: Project): boolean => {
   );
 };
 
-export default function App() {
-  // Load saved projects from localStorage if available, or fallback to initialProjects
-  const [projects, setProjects] = useState<Project[]>(() => {
-    try {
-      const saved = localStorage.getItem('buga_vr_projects_v2');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          // Discard legacy mock/dummy projects
-          const filtered = parsed.filter((p: Project) => !isLegacyDummyProject(p));
-          if (filtered.length > 0) {
-            const codeStaticMap: Record<string, string> = {
-              '01': '/panoramas/living.jpg',
-              '02': '/panoramas/kitchen.jpg',
-              '03': '/panoramas/bedroom.jpg',
-              '04': '/panoramas/entrance.jpg',
-              '05': '/panoramas/bath.jpg',
-            };
-            return filtered.map((p: Project) => ({
-              ...p,
-              rooms: p.rooms.map((r) => {
-                const isTransient = !r.panoramaUrl || r.panoramaUrl.startsWith('blob:');
-                if (isTransient) {
-                  return {
-                    ...r,
-                    panoramaUrl: codeStaticMap[r.code] || '/panoramas/living.jpg',
-                  };
-                }
-                return r;
-              }),
-            }));
-          }
+// Normalize loaded project room URLs to avoid transient blob links
+const sanitizeLoadedProjects = (list: Project[]): Project[] => {
+  const codeStaticMap: Record<string, string> = {
+    '01': '/panoramas/living.jpg',
+    '02': '/panoramas/kitchen.jpg',
+    '03': '/panoramas/bedroom.jpg',
+    '04': '/panoramas/entrance.jpg',
+    '05': '/panoramas/bath.jpg',
+  };
+  return list
+    .filter((p) => p && typeof p === 'object' && !isLegacyDummyProject(p))
+    .map((p: Project) => ({
+      ...p,
+      rooms: Array.isArray(p.rooms)
+        ? p.rooms.map((r) => {
+            const isTransient = !r.panoramaUrl || r.panoramaUrl.startsWith('blob:');
+            if (isTransient) {
+              return {
+                ...r,
+                panoramaUrl: codeStaticMap[r.code] || '/panoramas/living.jpg',
+              };
+            }
+            return r;
+          })
+        : [],
+    }));
+};
+
+const loadLocalFallbackProjects = (): Project[] => {
+  try {
+    const saved = localStorage.getItem('buga_vr_projects_v2');
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const sanitized = sanitizeLoadedProjects(parsed);
+        if (sanitized.length > 0) {
+          return sanitized;
         }
       }
-    } catch {
-      // fallback
     }
-    return initialProjects;
-  });
+  } catch {
+    // fallback
+  }
+  return initialProjects;
+};
+
+type SyncToastState = {
+  status: 'saving' | 'saved' | 'local' | 'error';
+  message: string;
+} | null;
+
+export default function App() {
+  const cloudConfigured = isCloudSyncConfigured();
+
+  // Load local/initial fallback immediately; if cloud URL is configured, hydrate via GET on mount
+  const [projects, setProjects] = useState<Project[]>(loadLocalFallbackProjects);
+  const [isInitialCloudLoading, setIsInitialCloudLoading] = useState<boolean>(cloudConfigured);
 
   // Active view: null = ProjectList (Screen 1), string = ProjectDetail (Screen 2)
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
@@ -75,17 +105,89 @@ export default function App() {
   const [isEditModalOpen, setIsEditModalOpen] = useState<boolean>(false);
   const [projectToDelete, setProjectToDelete] = useState<Project | null>(null);
 
+  // Cloud save toast feedback
+  const [syncToast, setSyncToast] = useState<SyncToastState>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const saveDebounceRef = useRef<number | null>(null);
+  const saveRequestIdRef = useRef<number>(0);
+  const latestProjectsRef = useRef<Project[]>(projects);
+
+  useEffect(() => {
+    latestProjectsRef.current = projects;
+  }, [projects]);
+
+  const showToast = useCallback((next: SyncToastState, autoHideMs?: number) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setSyncToast(next);
+    if (next && autoHideMs) {
+      toastTimerRef.current = window.setTimeout(() => {
+        setSyncToast(null);
+      }, autoHideMs);
+    }
+  }, []);
+
+  // Cleanup timers on unmount
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (saveDebounceRef.current) window.clearTimeout(saveDebounceRef.current);
+    };
+  }, []);
+
+  // Fetch latest projects from Google Apps Script Web App on initial page load
+  useEffect(() => {
+    if (!cloudConfigured) {
+      setIsInitialCloudLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsInitialCloudLoading(true);
+
+    fetchProjectsFromCloud()
+      .then((result) => {
+        if (cancelled) return;
+        if (!result.empty && Array.isArray(result.projects)) {
+          const sanitized = sanitizeLoadedProjects(result.projects);
+          setProjects(sanitized);
+          try {
+            localStorage.setItem('buga_vr_projects_v2', JSON.stringify(sanitized));
+          } catch {
+            // ignore
+          }
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.warn('Cloud fetch failed; using fallback project data:', err);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsInitialCloudLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cloudConfigured]);
+
   // Persist to localStorage whenever projects change
   useEffect(() => {
+    if (isInitialCloudLoading) return;
     try {
       localStorage.setItem('buga_vr_projects_v2', JSON.stringify(projects));
     } catch {
       // ignore
     }
-  }, [projects]);
+  }, [projects, isInitialCloudLoading]);
 
   // Auto-sync client's registered/modified projects to server source code in dev
   useEffect(() => {
+    if (isInitialCloudLoading) return;
     if (projects.length > 0) {
       fetch('/api/sync-projects', {
         method: 'POST',
@@ -95,28 +197,88 @@ export default function App() {
         // silently ignore in production/offline
       });
     }
-  }, [projects]);
+  }, [projects, isInitialCloudLoading]);
+
+  // Save projects to Google Sheets (debounced to coalesce rapid clicks like reordering)
+  const triggerCloudSave = useCallback(
+    (nextProjects: Project[]) => {
+      if (!isCloudSyncConfigured()) {
+        showToast(
+          {
+            status: 'local',
+            message: '로컬 저장 완료 (구글 시트 URL 미설정)',
+          },
+          2800
+        );
+        return;
+      }
+
+      if (saveDebounceRef.current) {
+        window.clearTimeout(saveDebounceRef.current);
+      }
+
+      const requestId = ++saveRequestIdRef.current;
+      showToast({ status: 'saving', message: '클라우드 저장 중...' });
+
+      saveDebounceRef.current = window.setTimeout(async () => {
+        try {
+          await saveProjectsToCloud(nextProjects);
+          if (requestId === saveRequestIdRef.current) {
+            showToast({ status: 'saved', message: '저장 완료' }, 2400);
+          }
+        } catch (err) {
+          console.error('Failed to save projects to Google Sheets:', err);
+          if (requestId === saveRequestIdRef.current) {
+            showToast(
+              {
+                status: 'error',
+                message: '클라우드 저장 실패 · 다시 시도해 주세요',
+              },
+              5000
+            );
+          }
+        }
+      }, 220);
+    },
+    [showToast]
+  );
+
+  // Unified helper for all admin project mutations (StrictMode-safe)
+  const commitProjectsChange = useCallback(
+    (updater: (prev: Project[]) => Project[]) => {
+      const prev = latestProjectsRef.current;
+      const next = updater(prev);
+      if (next !== prev) {
+        latestProjectsRef.current = next;
+        setProjects(next);
+        triggerCloudSave(next);
+      }
+    },
+    [triggerCloudSave]
+  );
 
   const activeProject =
     projects.find((p) => p.id === activeProjectId) || projects[0] || null;
 
   const handleCreateProject = (newProject: Project) => {
-    setProjects([newProject, ...projects]);
+    commitProjectsChange((prev) => [newProject, ...prev]);
     setActiveProjectId(newProject.id);
   };
 
   const handleUpdateProject = (updated: Project) => {
-    setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    commitProjectsChange((prev) =>
+      prev.map((p) => (p.id === updated.id ? updated : p))
+    );
   };
 
   const handleUpdateProjectThumbnail = (projectId: string, newThumbnail: string) => {
-    setProjects((prev) =>
+    commitProjectsChange((prev) =>
       prev.map((p) => (p.id === projectId ? { ...p, thumbnail: newThumbnail } : p))
     );
   };
 
   const handleMoveProject = (projectId: string, direction: 'prev' | 'next') => {
-    setProjects((prev) => {
+    commitProjectsChange((prev) => {
       const idx = prev.findIndex((p) => p.id === projectId);
       if (idx === -1) return prev;
       const targetIdx = direction === 'prev' ? idx - 1 : idx + 1;
@@ -135,7 +297,7 @@ export default function App() {
   };
 
   const handleConfirmDeleteProject = (projectId: string) => {
-    setProjects((prev) => prev.filter((p) => p.id !== projectId));
+    commitProjectsChange((prev) => prev.filter((p) => p.id !== projectId));
     if (activeProjectId === projectId) {
       setActiveProjectId(null);
     }
@@ -156,7 +318,14 @@ export default function App() {
 
       {/* 2. Main Content View Router */}
       <main className="flex-1 bg-[#FFFFFF]">
-        {activeProjectId && activeProject ? (
+        {isInitialCloudLoading ? (
+          <div className="min-h-[60vh] flex flex-col items-center justify-center space-y-3 text-[#666666] animate-fadeIn">
+            <Loader2 className="w-6 h-6 text-[#9E7B5C] animate-spin" />
+            <p className="text-xs font-mono tracking-wider text-[#777777]">
+              아카이브 데이터를 불러오는 중...
+            </p>
+          </div>
+        ) : activeProjectId && activeProject ? (
           /* 화면 2: 현장 상세 뷰 (3D VR 뷰어 & 인터랙션) */
           <ProjectDetail
             project={activeProject}
@@ -309,6 +478,42 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* 클라우드 저장 상태 토스트 알림 */}
+      {syncToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-5 right-5 z-50 flex items-center space-x-2.5 px-3.5 py-2.5 text-xs shadow-xl border animate-fadeIn ${
+            syncToast.status === 'error'
+              ? 'bg-rose-950/95 text-white border-rose-700'
+              : 'bg-[#111111]/95 text-white border-[#333333]'
+          }`}
+        >
+          {syncToast.status === 'saving' && (
+            <Loader2 className="w-3.5 h-3.5 text-[#9E7B5C] animate-spin shrink-0" />
+          )}
+          {syncToast.status === 'saved' && (
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          )}
+          {syncToast.status === 'local' && (
+            <CloudOff className="w-3.5 h-3.5 text-[#AAAAAA] shrink-0" />
+          )}
+          {syncToast.status === 'error' && (
+            <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+          )}
+          <span className="font-medium tracking-tight">{syncToast.message}</span>
+          {syncToast.status === 'error' && (
+            <button
+              type="button"
+              onClick={() => triggerCloudSave(latestProjectsRef.current)}
+              className="ml-1 px-2 py-0.5 text-[11px] bg-white/15 hover:bg-white/25 text-white transition-colors cursor-pointer"
+            >
+              재시도
+            </button>
+          )}
         </div>
       )}
     </div>
